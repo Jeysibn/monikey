@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react'
 import { Plus, TriangleAlert } from 'lucide-react'
 import { cn } from 'cn'
 
+import { UpcomingBills } from '@/components/bills/UpcomingBills'
 import { CreditCardSummary } from '@/components/CreditCardSummary'
 import { EmptyState } from '@/components/EmptyState'
 import { Moki } from '@/components/Moki'
@@ -14,11 +15,12 @@ import { WalletStack } from '@/components/wallet/WalletStack'
 import { addBlocked, addLabel } from '@/components/addState'
 import { Button } from '@/components/ui/button'
 import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import type { DueBill } from '@/lib/bills'
 import { monthLabel, monthOptions } from '@/lib/finance'
 import { formatPeso } from '@/lib/money'
 import { useDelayedFlag } from '@/useDelayedFlag'
 import type { Resource } from '@/useResource'
-import type { AccountsSnapshot, ActivityItem, ActivityPage, AddState, FinancialSummary } from '@/types'
+import type { AccountsSnapshot, ActivityItem, ActivityPage, AddState, BillsSnapshot, FinancialSummary } from '@/types'
 import type { WalletPreferencesV1 } from '@/wallet/walletPreferences'
 
 /*
@@ -52,6 +54,7 @@ export function OverviewView({
   accounts: accountsRes,
   summary: summaryRes,
   recent: recentRes,
+  bills: billsRes,
   month,
   loading: forcedLoading,
   addState,
@@ -63,6 +66,9 @@ export function OverviewView({
   onTransfer,
   onAddExpense,
   onOpenAccounts,
+  onPayBill,
+  onSkipBill,
+  onManageBills,
   walletPreferences,
   onOpenActivity,
 }: {
@@ -70,6 +76,7 @@ export function OverviewView({
   accounts: Resource<AccountsSnapshot> // the accounts' figures (not the categories, which only the forms need)
   summary: Resource<FinancialSummary>
   recent: Resource<ActivityPage>
+  bills: Resource<BillsSnapshot>
   month: string
   loading: boolean // ?demo=loading: show the skeleton whatever has arrived
   addState: AddState
@@ -81,6 +88,9 @@ export function OverviewView({
   onTransfer: (fromAccountId: number) => void // the wallet's Transfer, from the selected account
   onAddExpense: (accountId: number) => void
   onOpenAccounts: () => void
+  onPayBill: (item: DueBill, from: HTMLElement) => void // Quick Add, confirmed as an expense
+  onSkipBill: (item: DueBill) => Promise<string | null> // an error message, or null when it worked
+  onManageBills: (from: HTMLElement) => void
   walletPreferences: WalletPreferencesV1
   onOpenActivity: (month: string) => void
 }) {
@@ -278,6 +288,19 @@ export function OverviewView({
     </div>
   )
 
+  const billsSection = (
+    <UpcomingBills
+      key="bills"
+      bills={billsRes}
+      today={today}
+      loading={forcedLoading}
+      disabled={addBlocked(addState)}
+      onPay={onPayBill}
+      onSkip={onSkipBill}
+      onManage={onManageBills}
+    />
+  )
+
   const monthSection = (
     <Card key="month" role="region" aria-labelledby="this-month-title" className="min-w-0 lg:col-span-12">
       {/* This month. Income and expenses of the selected month; card payments are not counted. */}
@@ -366,6 +389,7 @@ export function OverviewView({
     ? [
         positionSection,
         welcomeSlot,
+        billsSection,
         // This month is a full-width strip; wallets and credit cards share the next row at equal height so their edges
         // line up; recent activity runs full width beneath.
         monthSection,
@@ -373,7 +397,7 @@ export function OverviewView({
         <div key="row-right" className="flex min-w-0 lg:col-span-6 xl:col-span-5 [&>*]:min-w-0 [&>*]:flex-1">{creditCardsSection}</div>,
         <div key="recent-row" className="min-w-0 lg:col-span-12">{recentActivitySection}</div>,
       ]
-    : [positionSection, welcomeSlot, monthSection, creditCardsSection, walletSection, recentActivitySection]
+    : [positionSection, welcomeSlot, billsSection, monthSection, creditCardsSection, walletSection, recentActivitySection]
 
   return (
     <div aria-busy={anyLoading}>

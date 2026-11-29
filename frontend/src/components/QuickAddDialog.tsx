@@ -21,6 +21,8 @@ export interface EntrySession {
   values: EntryValues
   target?: EntryTarget // edit only
   confirmFirst?: boolean // open on the delete confirmation (the desktop row's Delete button)
+  /** Confirming a bill occurrence (add only): saved through the bill's pay endpoint, not as a plain expense. */
+  bill?: { id: number; month: string; label: string; replaceCategory: boolean }
 }
 
 function Body({
@@ -71,6 +73,7 @@ function Body({
         recentAccountId={recentAccountId}
         recentPayFromId={recentPayFromId}
         initial={session.values}
+        bill={session.bill}
         amountRef={amountRef}
         onDirty={onDirty}
         onSavingChange={onSavingChange}
@@ -140,7 +143,7 @@ export function QuickAddDialog({
         >
           <Body
             // a fresh form (and confirmation) for every opening
-            key={`${session.mode}-${session.target?.table}-${session.target?.id}-${session.confirmFirst}-${session.values.kind}-${session.values.cardId}-${session.values.accountId}`}
+            key={`${session.mode}-${session.target?.table}-${session.target?.id}-${session.confirmFirst}-${session.bill?.id}-${session.bill?.month}-${session.values.kind}-${session.values.cardId}-${session.values.accountId}`}
             session={session}
             snapshot={snapshot}
             month={month}

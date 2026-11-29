@@ -3,6 +3,10 @@ import { parseAccountMoney, type AccountValues } from './lib/accountForm.ts'
 import { isValidDate, parseAmount, type EntryValues } from './lib/entryForm.ts'
 import { isMoney, MAX_MONEY_CENTAVOS, amountText } from './lib/money.ts'
 import type {
+  Bill,
+  BillOccurrence,
+  BillValues,
+  BillsSnapshot,
   AccountInfo,
   AccountsSnapshot,
   AnalyticsReport,
@@ -839,4 +843,56 @@ export function fromWireField(field: unknown): string | undefined {
     default_kakeibo_envelope: 'envelope',
   }
   return fields[field] ?? (['amount', 'name', 'balance', 'limit', 'owed', 'account', 'card', 'destination', 'category', 'date', 'note'].includes(field) ? field : undefined)
+}
+
+/* ---------- Upcoming Bills ---------- */
+
+function parseBill(value: unknown): Bill {
+  const row = record(value, 'bill')
+  const dueDay = row.due_day
+  if (typeof dueDay !== 'number' || !Number.isInteger(dueDay) || dueDay < 1 || dueDay > 31) throw contractError('bill due day')
+  if (typeof row.paused !== 'boolean') throw contractError('bill paused flag')
+  return {
+    id: id(row.id, 'bill id'),
+    name: string(row.name, 'bill name'),
+    dueDay,
+    categoryId: id(row.category_id, 'bill category'),
+    estimatedAmount: row.estimated_amount === null || row.estimated_amount === undefined ? null : toCentavos(row.estimated_amount, 'bill estimate'),
+    accountId: row.account_id === null || row.account_id === undefined ? null : id(row.account_id, 'bill account'),
+    paused: row.paused,
+  }
+}
+
+const BILL_DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/
+
+export function fromWireBills(value: unknown): BillsSnapshot {
+  const row = record(value, 'bills')
+  if (typeof row.today !== 'string' || !BILL_DATE.test(row.today)) throw contractError('bills date')
+  if (!Array.isArray(row.schedules) || !Array.isArray(row.occurrences)) throw contractError('bills')
+  const schedules = row.schedules.map(parseBill)
+  const ids = new Set(schedules.map((bill) => bill.id))
+  if (ids.size !== schedules.length) throw contractError('bills')
+  const occurrences = row.occurrences.map((item): BillOccurrence => {
+    const o = record(item, 'bill occurrence')
+    const billId = id(o.bill_id, 'occurrence bill')
+    if (!ids.has(billId) || typeof o.month !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(o.month)) throw contractError('bill occurrence')
+    if (typeof o.due_date !== 'string' || !BILL_DATE.test(o.due_date) || !o.due_date.startsWith(o.month)) throw contractError('bill occurrence date')
+    return { billId, month: o.month, dueDate: o.due_date }
+  })
+  return { today: row.today, schedules, occurrences }
+}
+
+/** The create and edit body. The estimate and account are always sent so an edit can clear them. */
+export function toWireBill(values: BillValues) {
+  const estimate = values.estimatedAmount.trim() === '' ? null : parseAmount(values.estimatedAmount)
+  if (estimate && !estimate.ok) throw new Error('The bill estimate must be validated before it is sent.')
+  const dueDay = Number(values.dueDay)
+  if (values.categoryId === null || !Number.isInteger(dueDay)) throw new Error('The bill must be validated before it is sent.')
+  return {
+    name: values.name.trim().replace(/\s+/g, ' '),
+    due_day: dueDay,
+    category_id: values.categoryId,
+    estimated_amount: estimate ? amountText(estimate.centavos) : null,
+    account_id: values.accountId,
+  }
 }

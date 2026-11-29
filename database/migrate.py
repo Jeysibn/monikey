@@ -27,6 +27,7 @@ MIGRATIONS = tuple(MIGRATION_DIR / f"{version:03d}_{name}.sql" for version, name
     (7, "custom_categories"),
     (8, "category_icons"),
     (9, "category_colors"),
+    (10, "upcoming_bills"),
 ))
 LEDGER = "monikey_schema_migrations"
 LOCK_KEY = 741_309_221
@@ -196,9 +197,47 @@ def infer_baseline(connection: psycopg.Connection) -> int:
             raise MigrationError("Migration 009 is present without a complete migration 008 schema.")
         version = 9
 
+    bill_tables = {"bills", "bill_pause_periods", "bill_occurrences"}
+    bill_constraints = {
+        "bills_pkey",
+        "bills_name_check",
+        "bills_due_day_check",
+        "bills_estimated_amount_check",
+        "bills_category_id_fkey",
+        "bills_account_id_fkey",
+        "bill_pause_periods_pkey",
+        "bill_pause_periods_bill_id_fkey",
+        "bill_pause_periods_dates_valid",
+        "bill_occurrences_pkey",
+        "bill_occurrences_bill_id_fkey",
+        "bill_occurrences_transaction_id_fkey",
+        "bill_occurrences_transaction_id_key",
+        "bill_occurrences_occurrence_month_check",
+        "bill_occurrences_skip_has_no_transaction",
+    }
+    bill_indexes = {
+        "idx_bills_category",
+        "idx_bills_account",
+        "idx_bill_pause_periods_bill",
+        "idx_bill_pause_periods_one_open",
+    }
+    bill_markers = (
+        bill_tables.issubset(tables),
+        bill_constraints.issubset(constraints),
+        bill_indexes.issubset(indexes),
+    )
+    if any(bill_markers) and not all(bill_markers):
+        raise MigrationError("Migration 010 appears partial; refusing adoption.")
+    if all(bill_markers):
+        if version < 9:
+            raise MigrationError("Migration 010 is present without a complete migration 009 schema.")
+        version = 10
+
     known_tables = set(core) | {"account_transfers", LEDGER}
     if version >= 5:
         known_tables |= kakeibo_tables
+    if version >= 10:
+        known_tables |= bill_tables
     unexpected_tables = set(tables) - known_tables
     if unexpected_tables:
         raise MigrationError("Existing schema contains unrecognized tables; refusing adoption.")
@@ -233,6 +272,12 @@ def infer_baseline(connection: psycopg.Connection) -> int:
         expected_columns["categories"].add("icon_key")
     if version >= 9:
         expected_columns["categories"].add("color_key")
+    if version >= 10:
+        expected_columns["bills"] = {
+            "id", "name", "due_day", "category_id", "estimated_amount", "account_id", "starts_on", "paused", "created_at"
+        }
+        expected_columns["bill_pause_periods"] = {"id", "bill_id", "paused_on", "resumed_on"}
+        expected_columns["bill_occurrences"] = {"bill_id", "occurrence_month", "skipped", "transaction_id"}
     for table, columns in expected_columns.items():
         if tables.get(table) != columns:
             raise MigrationError(f"Existing table {table} has an unrecognized column set; refusing adoption.")
@@ -244,6 +289,8 @@ def infer_baseline(connection: psycopg.Connection) -> int:
         expected_custom_indexes.add("idx_transactions_kakeibo_date_envelope")
     if version >= 7:
         expected_custom_indexes.add("idx_categories_normalized_name_type")
+    if version >= 10:
+        expected_custom_indexes |= bill_indexes
     actual_custom_indexes = {name for name in indexes if name.startswith("idx_")}
     if actual_custom_indexes != expected_custom_indexes:
         raise MigrationError("Existing schema has missing or unrecognized MoniKey indexes; refusing adoption.")

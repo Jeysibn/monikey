@@ -121,6 +121,27 @@ def baseline_009() -> CatalogConnection:
     return connection
 
 
+def baseline_010() -> CatalogConnection:
+    connection = baseline_009()
+    connection.tables["bills"] = {
+        "id", "name", "due_day", "category_id", "estimated_amount", "account_id", "starts_on", "paused", "created_at"
+    }
+    connection.tables["bill_pause_periods"] = {"id", "bill_id", "paused_on", "resumed_on"}
+    connection.tables["bill_occurrences"] = {"bill_id", "occurrence_month", "skipped", "transaction_id"}
+    connection.constraints.update({
+        "bills_pkey", "bills_category_id_fkey", "bills_account_id_fkey",
+        "bills_name_check", "bills_due_day_check", "bills_estimated_amount_check",
+        "bill_pause_periods_pkey", "bill_pause_periods_bill_id_fkey", "bill_pause_periods_dates_valid",
+        "bill_occurrences_pkey", "bill_occurrences_bill_id_fkey", "bill_occurrences_transaction_id_fkey",
+        "bill_occurrences_transaction_id_key", "bill_occurrences_occurrence_month_check",
+        "bill_occurrences_skip_has_no_transaction",
+    })
+    connection.indexes.update({
+        "idx_bills_category", "idx_bills_account", "idx_bill_pause_periods_bill", "idx_bill_pause_periods_one_open",
+    })
+    return connection
+
+
 class MigrationRunnerTests(unittest.TestCase):
     def test_refuses_to_adopt_partial_core_schema(self):
         connection = baseline_001()
@@ -153,9 +174,18 @@ class MigrationRunnerTests(unittest.TestCase):
         self.assertEqual(migrate.infer_baseline(baseline_003()), 3)
 
     def test_migration_009_follows_icons_and_keeps_older_baselines(self):
-        self.assertEqual(len(migrate.MIGRATIONS), 9)
+        self.assertEqual(len(migrate.MIGRATIONS), 10)
         self.assertEqual(migrate.infer_baseline(baseline_008()), 8)
         self.assertEqual(migrate.infer_baseline(baseline_009()), 9)
+
+    def test_migration_010_follows_category_colors(self):
+        self.assertEqual(migrate.infer_baseline(baseline_010()), 10)
+
+    def test_refuses_partial_migration_010_state(self):
+        connection = baseline_010()
+        connection.tables.pop("bill_occurrences")
+        with self.assertRaisesRegex(migrate.MigrationError, "010 appears partial"):
+            migrate.infer_baseline(connection)
 
     def test_refuses_partial_migration_009_state(self):
         connection = baseline_009()
@@ -164,7 +194,7 @@ class MigrationRunnerTests(unittest.TestCase):
             migrate.infer_baseline(connection)
 
     def test_migration_008_follows_category_lifecycle_without_changing_older_baselines(self):
-        self.assertEqual(len(migrate.MIGRATIONS), 9)
+        self.assertEqual(len(migrate.MIGRATIONS), 10)
         self.assertEqual(migrate.infer_baseline(baseline_006()), 6)
         self.assertEqual(migrate.infer_baseline(baseline_007()), 7)
         self.assertEqual(migrate.infer_baseline(baseline_008()), 8)
@@ -185,7 +215,8 @@ class MigrationRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(migrate.MigrationError, "verified release workflow"):
             migrate.require_migration_permission(3, apply_missing=False)
             migrate.require_migration_permission(6, apply_missing=False)
-        migrate.require_migration_permission(9, apply_missing=False)
+            migrate.require_migration_permission(9, apply_missing=False)
+        migrate.require_migration_permission(10, apply_missing=False)
 
     def test_rejects_unrecognized_extra_tables_and_columns(self):
         connection = baseline_003()

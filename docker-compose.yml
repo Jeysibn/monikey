@@ -17,6 +17,7 @@ services:
       - ./database/007_custom_categories.sql:/docker-entrypoint-initdb.d/006_custom_categories.sql:ro
       - ./database/008_category_icons.sql:/docker-entrypoint-initdb.d/007_category_icons.sql:ro
       - ./database/009_category_colors.sql:/docker-entrypoint-initdb.d/008_category_colors.sql:ro
+      - ./database/010_upcoming_bills.sql:/docker-entrypoint-initdb.d/009_upcoming_bills.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U monikey_app -d monikey_dev"]
       interval: 5s

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from calendar import monthrange
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal
@@ -200,6 +201,39 @@ class TransactionEnvelopeInput(InputModel):
     kakeibo_envelope: KakeiboEnvelope | None
 
 
+def normalize_bill_name(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Bill name must be text.")
+    name = " ".join(value.split())
+    if not name or len(name) > 60:
+        raise ValueError("Bill name must be between 1 and 60 characters.")
+    return name
+
+
+BillName = Annotated[str, BeforeValidator(normalize_bill_name), StringConstraints(min_length=1, max_length=60)]
+
+
+class BillInput(InputModel):
+    name: BillName
+    due_day: Annotated[int, Field(ge=1, le=31)]
+    category_id: Annotated[int, Field(gt=0)]
+    estimated_amount: PositiveMoney | None = ...
+    account_id: Annotated[int | None, Field(gt=0)] = ...
+
+
+class BillPauseInput(InputModel):
+    paused: bool
+
+
+class BillPatchInput(InputModel):
+    # A pause patch is accepted separately; full edits must include explicit nullable fields.
+    name: BillName = ...
+    due_day: Annotated[int, Field(ge=1, le=31)] = ...
+    category_id: Annotated[int, Field(gt=0)] = ...
+    estimated_amount: PositiveMoney | None = ...
+    account_id: Annotated[int | None, Field(gt=0)] = ...
+
+
 class KakeiboMonthPlanInput(InputModel):
     planned_income: NonnegativeMoney
     allocated_starting_funds: NonnegativeMoney
@@ -237,6 +271,10 @@ class ApiProblem(Exception):
 
 
 app = FastAPI(title="MoniKey API", version="1.2.0")
+
+
+def manila_today() -> date:
+    return datetime.now(ZoneInfo("Asia/Manila")).date()
 
 
 @app.exception_handler(ApiProblem)
@@ -743,6 +781,90 @@ def get_transaction(connection: psycopg.Connection, record_id: int) -> dict[str,
     return transaction_response(row)
 
 
+def bill_response(row: dict[str, object]) -> dict[str, object]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "due_day": row["due_day"],
+        "category_id": row["category_id"],
+        "estimated_amount": None if row["estimated_amount"] is None else format_money(row["estimated_amount"]),
+        "account_id": row["account_id"],
+        "paused": row["paused"],
+    }
+
+
+def bill_month_bounds(month: str) -> date:
+    if not MonthPattern.fullmatch(month):
+        raise ApiProblem(422, "invalid_field", "Month must use YYYY-MM format.", "month")
+    start, _ = month_bounds(month)
+    return start
+
+
+def bill_due_date(month_start: date, due_day: int) -> date:
+    return month_start.replace(day=min(due_day, monthrange(month_start.year, month_start.month)[1]))
+
+
+def next_month(month_start: date) -> date:
+    if month_start.month == 12:
+        return date(month_start.year + 1, 1, 1)
+    return date(month_start.year, month_start.month + 1, 1)
+
+
+def bill_is_eligible(
+    connection: psycopg.Connection,
+    bill: dict[str, object],
+    month_start: date,
+    today: date,
+) -> bool:
+    due_date = bill_due_date(month_start, bill["due_day"])
+    if month_start < bill["starts_on"].replace(day=1) or due_date > today + timedelta(days=30):
+        return False
+    periods = connection.execute(
+        "SELECT paused_on, resumed_on FROM bill_pause_periods WHERE bill_id = %s",
+        (bill["id"],),
+    ).fetchall()
+    return not any(
+        due_date >= period["paused_on"]
+        and (period["resumed_on"] is None or due_date < period["resumed_on"])
+        for period in periods
+    )
+
+
+def validate_bill_category(
+    connection: psycopg.Connection,
+    category_id: int,
+    *,
+    archived_status: int = 422,
+    allow_archived: bool = False,
+) -> None:
+    category = connection.execute(
+        "SELECT type, is_archived FROM categories WHERE id = %s FOR SHARE",
+        (category_id,),
+    ).fetchone()
+    if category is None:
+        raise ApiProblem(400, "invalid_field", "Choose an existing category.", "category_id")
+    if category["type"] != "expense":
+        raise ApiProblem(422, "invalid_field", "Bills need an expense category.", "category_id")
+    if category["is_archived"] and not allow_archived:
+        raise ApiProblem(
+            archived_status,
+            "category_archived",
+            "Choose an active expense category before recording this bill.",
+            "category_id",
+        )
+
+
+def fetch_bill(connection: psycopg.Connection, bill_id: int, *, lock: bool = False) -> dict[str, object]:
+    row = connection.execute(
+        """SELECT id, name, due_day, category_id, estimated_amount, account_id, starts_on, paused
+             FROM bills WHERE id = %s""" + (" FOR UPDATE" if lock else ""),
+        (bill_id,),
+    ).fetchone()
+    if row is None:
+        raise ApiProblem(404, "not_found", "Bill not found.")
+    return row
+
+
 def get_payment(connection: psycopg.Connection, record_id: int) -> dict[str, object]:
     row = connection.execute(
         """
@@ -755,6 +877,193 @@ def get_payment(connection: psycopg.Connection, record_id: int) -> dict[str, obj
     if row is None:
         raise ApiProblem(404, "not_found", "Card payment not found.")
     return payment_response(row)
+
+
+@app.get("/api/bills")
+def list_bills() -> dict[str, object]:
+    today = manila_today()
+    end_date = today + timedelta(days=30)
+    with open_connection() as connection:
+        schedule_rows = connection.execute(
+            """SELECT id, name, due_day, category_id, estimated_amount, account_id, starts_on, paused
+                 FROM bills ORDER BY id"""
+        ).fetchall()
+        resolved_rows = connection.execute(
+            "SELECT bill_id, occurrence_month, skipped, transaction_id FROM bill_occurrences"
+        ).fetchall()
+        period_rows = connection.execute(
+            "SELECT bill_id, paused_on, resumed_on FROM bill_pause_periods"
+        ).fetchall()
+
+    resolved = {
+        (row["bill_id"], row["occurrence_month"]): row
+        for row in resolved_rows
+        if row["skipped"] or row["transaction_id"] is not None
+    }
+    periods: dict[int, list[dict[str, object]]] = {}
+    for period in period_rows:
+        periods.setdefault(period["bill_id"], []).append(period)
+
+    occurrences: list[dict[str, object]] = []
+    for bill in schedule_rows:
+        month_start = bill["starts_on"].replace(day=1)
+        while month_start <= end_date:
+            due_date = bill_due_date(month_start, bill["due_day"])
+            is_paused = any(
+                due_date >= period["paused_on"]
+                and (period["resumed_on"] is None or due_date < period["resumed_on"])
+                for period in periods.get(bill["id"], [])
+            )
+            if (
+                due_date <= end_date
+                and not is_paused
+                and (bill["id"], month_start) not in resolved
+            ):
+                occurrences.append({
+                    "bill_id": bill["id"],
+                    "month": month_start.strftime("%Y-%m"),
+                    "due_date": due_date.isoformat(),
+                })
+            month_start = next_month(month_start)
+
+    occurrences.sort(key=lambda row: (row["due_date"], row["bill_id"]))
+    return {
+        "today": today.isoformat(),
+        "schedules": [bill_response(row) for row in schedule_rows],
+        "occurrences": occurrences,
+    }
+
+
+@app.post("/api/bills", status_code=201)
+def create_bill(values: BillInput) -> dict[str, object]:
+    today = manila_today()
+    with open_connection() as connection:
+        validate_bill_category(connection, values.category_id)
+        if values.account_id is not None and connection.execute(
+            "SELECT 1 FROM accounts WHERE id = %s", (values.account_id,)
+        ).fetchone() is None:
+            raise ApiProblem(400, "invalid_field", "Choose an existing account.", "account_id")
+        row = connection.execute(
+            """INSERT INTO bills (name, due_day, category_id, estimated_amount, account_id, starts_on)
+                 VALUES (%s, %s, %s, %s, %s, %s)
+                 RETURNING id, name, due_day, category_id, estimated_amount, account_id, starts_on, paused""",
+            (values.name, values.due_day, values.category_id, values.estimated_amount, values.account_id, today),
+        ).fetchone()
+    return bill_response(row)
+
+
+@app.patch("/api/bills/{bill_id}")
+def update_bill(
+    bill_id: Annotated[int, Path(gt=0)],
+    values: BillPatchInput | BillPauseInput,
+) -> dict[str, object]:
+    with open_connection() as connection:
+        bill = fetch_bill(connection, bill_id, lock=True)
+        if isinstance(values, BillPauseInput):
+            if values.paused != bill["paused"]:
+                today = manila_today()
+                if values.paused:
+                    connection.execute(
+                        "INSERT INTO bill_pause_periods (bill_id, paused_on) VALUES (%s, %s)",
+                        (bill_id, today),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE bill_pause_periods SET resumed_on = %s WHERE bill_id = %s AND resumed_on IS NULL",
+                        (today, bill_id),
+                    )
+                connection.execute("UPDATE bills SET paused = %s WHERE id = %s", (values.paused, bill_id))
+        else:
+            validate_bill_category(
+                connection,
+                values.category_id,
+                allow_archived=values.category_id == bill["category_id"],
+            )
+            if values.account_id is not None and connection.execute(
+                "SELECT 1 FROM accounts WHERE id = %s", (values.account_id,)
+            ).fetchone() is None:
+                raise ApiProblem(400, "invalid_field", "Choose an existing account.", "account_id")
+            connection.execute(
+                """UPDATE bills SET name = %s, due_day = %s, category_id = %s,
+                           estimated_amount = %s, account_id = %s WHERE id = %s""",
+                (values.name, values.due_day, values.category_id, values.estimated_amount, values.account_id, bill_id),
+            )
+        row = fetch_bill(connection, bill_id)
+    return bill_response(row)
+
+
+@app.post("/api/bills/{bill_id}/occurrences/{month}/skip", status_code=204)
+def skip_bill_occurrence(
+    bill_id: Annotated[int, Path(gt=0)],
+    month: str,
+) -> Response:
+    month_start = bill_month_bounds(month)
+    today = manila_today()
+    try:
+        with open_connection() as connection:
+            bill = fetch_bill(connection, bill_id, lock=True)
+            existing = connection.execute(
+                "SELECT skipped, transaction_id FROM bill_occurrences WHERE bill_id = %s AND occurrence_month = %s",
+                (bill_id, month_start),
+            ).fetchone()
+            if existing is not None and (existing["skipped"] or existing["transaction_id"] is not None):
+                raise ApiProblem(409, "bill_occurrence_resolved", "This bill occurrence was already paid or skipped.")
+            if not bill_is_eligible(connection, bill, month_start, today):
+                raise ApiProblem(409, "bill_occurrence_unavailable", "This bill occurrence is not currently eligible.")
+            connection.execute(
+                """INSERT INTO bill_occurrences (bill_id, occurrence_month, skipped)
+                     VALUES (%s, %s, TRUE)
+                     ON CONFLICT (bill_id, occurrence_month) DO UPDATE SET skipped = TRUE
+                     WHERE bill_occurrences.skipped = FALSE AND bill_occurrences.transaction_id IS NULL""",
+                (bill_id, month_start),
+            )
+    except psycopg.errors.UniqueViolation:
+        raise ApiProblem(409, "bill_occurrence_resolved", "This bill occurrence was already paid or skipped.") from None
+    return Response(status_code=204)
+
+
+@app.post("/api/bills/{bill_id}/occurrences/{month}/pay", status_code=201)
+def pay_bill_occurrence(
+    values: TransactionInput,
+    bill_id: Annotated[int, Path(gt=0)],
+    month: str,
+) -> dict[str, object]:
+    month_start = bill_month_bounds(month)
+    today = manila_today()
+    try:
+        with open_connection() as connection:
+            bill = fetch_bill(connection, bill_id, lock=True)
+            existing = connection.execute(
+                "SELECT skipped, transaction_id FROM bill_occurrences WHERE bill_id = %s AND occurrence_month = %s",
+                (bill_id, month_start),
+            ).fetchone()
+            if existing is not None and (existing["skipped"] or existing["transaction_id"] is not None):
+                raise ApiProblem(409, "bill_occurrence_resolved", "This bill occurrence was already paid or skipped.")
+            if not bill_is_eligible(connection, bill, month_start, today):
+                raise ApiProblem(409, "bill_occurrence_unavailable", "This bill occurrence is not currently eligible.")
+            validate_bill_category(connection, values.category_id)
+            validate_transaction_references(connection, values, expected_category_type="expense", kakeibo_envelope=values.kakeibo_envelope)
+            row = connection.execute(
+                """INSERT INTO transactions
+                     (account_id, category_id, amount, transaction_date, note, kakeibo_envelope)
+                     VALUES (%s, %s, %s, %s, %s, %s)
+                     RETURNING id, account_id, category_id, amount, transaction_date, note, kakeibo_envelope, created_at""",
+                (values.account_id, values.category_id, values.amount, values.transaction_date, values.note, values.kakeibo_envelope),
+            ).fetchone()
+            resolution = connection.execute(
+                """INSERT INTO bill_occurrences (bill_id, occurrence_month, transaction_id)
+                     VALUES (%s, %s, %s)
+                     ON CONFLICT (bill_id, occurrence_month) DO UPDATE
+                       SET transaction_id = EXCLUDED.transaction_id
+                       WHERE bill_occurrences.skipped = FALSE AND bill_occurrences.transaction_id IS NULL
+                     RETURNING bill_id""",
+                (bill_id, month_start, row["id"]),
+            ).fetchone()
+            if resolution is None:
+                raise ApiProblem(409, "bill_occurrence_resolved", "This bill occurrence was already paid or skipped.")
+    except psycopg.errors.UniqueViolation:
+        raise ApiProblem(409, "bill_occurrence_resolved", "This bill occurrence was already paid or skipped.") from None
+    return transaction_response(row)
 
 
 @app.get("/api/health/live")
@@ -1040,8 +1349,12 @@ def delete_category(category_id: Annotated[int, Path(gt=0)]) -> Response:
             "SELECT EXISTS (SELECT 1 FROM transactions WHERE category_id = %s) AS referenced",
             (category_id,),
         ).fetchone()["referenced"]
-        if referenced:
-            raise ApiProblem(409, "category_in_use", "This category has transactions. Archive it instead.")
+        used_by_bill = connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM bills WHERE category_id = %s) AS referenced",
+            (category_id,),
+        ).fetchone()["referenced"]
+        if referenced or used_by_bill:
+            raise ApiProblem(409, "category_in_use", "This category is used by a transaction or bill. Archive it instead.")
         connection.execute("DELETE FROM categories WHERE id = %s", (category_id,))
     return Response(status_code=204)
 

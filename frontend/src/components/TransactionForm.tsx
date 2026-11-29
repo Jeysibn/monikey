@@ -81,6 +81,7 @@ export function TransactionForm({
   onSubmit,
   onCancel,
   onDeleteRequest,
+  bill,
 }: {
   mode: 'add' | 'edit'
   hidden?: boolean // the delete confirmation is showing: keep what was typed, show nothing
@@ -95,8 +96,11 @@ export function TransactionForm({
   onSubmit: (values: EntryValues) => Promise<void>
   onCancel: () => void
   onDeleteRequest: () => void
+  /** Paying a bill occurrence: the type is fixed to Expense, and the bill is named at the top. */
+  bill?: { label: string; replaceCategory: boolean }
 }) {
   const editing = mode === 'edit'
+  const fixedKind = editing || bill !== undefined
   const [values, setValues] = useState(initial)
   const [touched, setTouched] = useState<Set<EntryField>>(new Set())
   const [submitted, setSubmitted] = useState(false)
@@ -189,7 +193,7 @@ export function TransactionForm({
   const warnings = editing ? [] : notices(values, snapshot)
   const amountValid = parseAmount(values.amount).ok
   const kindWord = values.kind === 'payment' ? 'card payment' : values.kind
-  const title = editing ? `Edit ${kindWord}` : values.kind === 'payment' ? 'Pay credit card' : values.kind === 'transfer' ? 'Transfer money' : 'Add transaction'
+  const title = editing ? `Edit ${kindWord}` : bill ? 'Pay bill' : values.kind === 'payment' ? 'Pay credit card' : values.kind === 'transfer' ? 'Transfer money' : 'Add transaction'
   const saveLabel = editing ? 'Save changes' : SAVE_LABEL[values.kind]
 
   const accountError = shown('account')
@@ -240,14 +244,22 @@ export function TransactionForm({
             </div>
           )}
 
-          {editing ? (
+          {bill && (
+            <p className="text-sm text-muted-foreground" data-testid="bill-context">
+              Paying <span className="font-semibold text-foreground">{bill.label}</span>. Confirm the amount, date and account you actually paid with.
+            </p>
+          )}
+          {bill?.replaceCategory && (
+            <InlineNotice tone="warning">This bill&rsquo;s category is archived or gone. Choose another expense category to continue.</InlineNotice>
+          )}
+          {fixedKind ? (
             <p className="text-sm text-muted-foreground">
               Type: <span className="font-semibold text-foreground">{kindWord.charAt(0).toUpperCase() + kindWord.slice(1)}</span>
             </p>
           ) : (
             <SegmentedControl legend="Type" name="qa-kind" value={values.kind} options={KINDS} onChange={changeKind} />
           )}
-          {!editing && values.kind === 'expense' && (
+          {!fixedKind && values.kind === 'expense' && (
             <p className="-mt-2 text-sm text-muted-foreground">
               Paying a card bill?{' '}
               <button type="button" className="cursor-pointer font-semibold text-primary underline" onClick={() => changeKind('payment')}>

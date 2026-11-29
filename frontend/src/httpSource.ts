@@ -7,6 +7,8 @@ import { compareTimestamps } from './lib/timestamp.ts'
 import { isMonday } from './lib/kakeibo.ts'
 import {
   fromWireAccounts,
+  fromWireBills,
+  toWireBill,
   fromWireAnalytics,
   fromWireEditableAccount,
   fromWireCategories,
@@ -113,6 +115,12 @@ function kakeiboPath(month: string, suffix = ''): string {
 function weekPath(weekStart: string): string {
   if (!isMonday(weekStart)) throw new Error('A Kakeibo week must start on a Monday, like 2026-10-19.')
   return `/api/kakeibo/weeks/${weekStart}`
+}
+
+/** "/api/bills/3/occurrences/2026-10". The month is checked first, so nothing else can reach the path. */
+function billPath(id: number, month: string): string {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new Error('A bill month must look like 2026-10.')
+  return `/api/bills/${positiveId(id)}/occurrences/${month}`
 }
 
 const positiveId = (value: number): number => {
@@ -298,6 +306,27 @@ export function createHttpSource(fetcher: Fetcher = globalThis.fetch): DataSourc
 
     async classifyExpense(transactionId, envelope) {
       await write(`/api/transactions/${positiveId(transactionId)}/kakeibo-envelope`, 'PATCH', fetcher, { kakeibo_envelope: envelope })
+    },
+
+    async loadBills(signal) {
+      return fromWireBills(await getJson('/api/bills', signal, fetcher))
+    },
+
+    async saveBill(values, id) {
+      await write(id === undefined ? '/api/bills' : `/api/bills/${positiveId(id)}`, id === undefined ? 'POST' : 'PATCH', fetcher, toWireBill(values))
+    },
+
+    async setBillPaused(id, paused) {
+      await write(`/api/bills/${positiveId(id)}`, 'PATCH', fetcher, { paused })
+    },
+
+    async skipBillOccurrence(id, month) {
+      await write(`${billPath(id, month)}/skip`, 'POST', fetcher)
+    },
+
+    async payBillOccurrence(id, month, values) {
+      if (values.kind !== 'expense') throw new Error('A bill is paid with an expense.')
+      await write(`${billPath(id, month)}/pay`, 'POST', fetcher, toWireEntryInput(values))
     },
 
     async setCategoryEnvelope(categoryId, envelope) {

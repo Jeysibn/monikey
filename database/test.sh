@@ -62,5 +62,7 @@ run_sql_file "$script_dir/tests/category_icons_migration.sql"
 run_sql_file "$script_dir/tests/category_colors_before.sql"
 run_sql_file "$script_dir/009_category_colors.sql"
 run_sql_file "$script_dir/tests/category_colors_migration.sql"
+run_sql_file "$script_dir/010_upcoming_bills.sql"
+run_sql_file "$script_dir/tests/upcoming_bills.sql"
 run_sql_file "$script_dir/tests/accounting.sql"
 python3 -m unittest discover -s "$script_dir/tests" -p 'test_*.py'

@@ -3,6 +3,8 @@ import type {
   AccountsSnapshot,
   AnalyticsReport,
   ActivityPage,
+  BillValues,
+  BillsSnapshot,
   Category,
   EntryTarget,
   EntryValues,
@@ -86,6 +88,17 @@ export interface DataSource {
   classifyExpense(transactionId: number, envelope: KakeiboEnvelope | null): Promise<void>
   /** Set or clear an expense category's suggested envelope. Saved expenses keep their envelopes. */
   setCategoryEnvelope(categoryId: number, envelope: KakeiboEnvelope | null): Promise<void>
+
+  /* Upcoming Bills. Schedules and unpaid occurrences are planning data: only paying one records an expense. */
+  /** Every schedule plus the unpaid, unskipped occurrences that are overdue or due in the next 30 days. */
+  loadBills(signal: AbortSignal): Promise<BillsSnapshot>
+  /** Create (no id) or edit a schedule. */
+  saveBill(values: BillValues, id?: number): Promise<void>
+  setBillPaused(id: number, paused: boolean): Promise<void>
+  /** Skip one month of a schedule ("YYYY-MM"); the other months stay scheduled. */
+  skipBillOccurrence(id: number, month: string): Promise<void>
+  /** Record the confirmed expense and mark the occurrence paid, in one request (the server does both in one transaction). */
+  payBillOccurrence(id: number, month: string, values: EntryValues): Promise<void>
 }
 
 /**

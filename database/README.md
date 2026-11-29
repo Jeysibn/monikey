@@ -5,8 +5,9 @@ category seed, and isolated accounting checks. The financial model has five
 tables: `accounts`, `categories`, `transactions`, `credit_card_payments`, and
 `account_transfers`.
 
-Migration 005 adds two Kakeibo metadata tables alongside those five financial
-tables. It does not replace or alter the accounting model.
+Migration 005 adds two Kakeibo metadata tables and migration 010 adds bill
+schedule, pause-history and occurrence metadata alongside those five financial
+tables. They do not replace or alter the accounting model.
 
 The local Compose stack mounts the schema and seed into PostgreSQL's
 first-volume initialization directory and stores data in a named volume. Those
@@ -88,21 +89,30 @@ restart/backup-restore evidence are documented in the
   defaults and saved Kakeibo classifications are unchanged. Additive, but a
   verified backup is still required, and the existing backup-gated release flow
   still authorizes it.
+- `010_upcoming_bills.sql` adds monthly bill schedules, pause history and per-month
+  skip/payment links for ADR-027. Schedules are planning metadata; only a linked
+  ordinary expense changes account positions and actuals. Deleting a linked
+  transaction clears the link so an eligible occurrence reopens. Categories
+  referenced by schedules cannot be deleted. Apply with the existing verified
+  backup-gated migration process; the API does not migrate databases itself.
 - `tests/category_colors_before.sql` / `tests/category_colors_migration.sql`
   verify the 008→009 upgrade (history and balances unchanged, no backfill, old
   icon still valid) and the new color and icon constraints.
+- `tests/upcoming_bills.sql` checks that deleting a linked transaction reopens
+  its occurrence, skipped occurrences cannot also be paid, and referenced
+  categories remain protected.
 - `tests/category_icons_before.sql` creates a synthetic pre-008 transaction;
   `tests/category_icons_migration.sql` verifies migration 008 leaves its
   category ID, amount, envelope and account balance unchanged, allows a
   registry key, and rejects an arbitrary URL.
 - `test.sh` starts a temporary PostgreSQL container without publishing a port
   or mounting persistent storage, applies the schema, simulates the old baseline
-  constraints, applies migrations 003–009 in order, seeds categories twice,
+  constraints, applies migrations 003–010 in order, seeds categories twice,
   runs migration-preservation and accounting checks, and removes the container
   on exit.
 - `rehearse_recovery.sh` builds an earlier schema with fictional records in a
   disposable PostgreSQL 17.6 container, creates and inspects a custom-format
-  backup, restores it to an independent database, applies migrations 005–009
+  backup, restores it to an independent database, applies migrations 005–010
   to a second restored copy, and calls the API against that copy. It
   compares account positions, financial row counts and totals before and after.
 - `rehearse_http_integration.py` exercises a fresh Compose stack through the

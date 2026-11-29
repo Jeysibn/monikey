@@ -356,3 +356,38 @@ export interface MockData {
 
 /** Whether Add transaction can be used: not until the accounts have loaded, and not before the first account exists. */
 export type AddState = 'ready' | 'loading' | 'no-accounts'
+
+/* ---------- Upcoming Bills (docs/architecture/UPCOMING_BILLS_PROPOSAL.md) ---------- */
+
+/** A monthly bill schedule. Planning data only: it never changes balances, totals or Kakeibo actuals. */
+export interface Bill {
+  id: number
+  name: string
+  dueDay: number // 1-31; a short month uses its last day
+  categoryId: number // an expense category
+  estimatedAmount: Centavos | null
+  accountId: number | null // the account usually paid from
+  paused: boolean
+}
+
+/** One unpaid, unskipped month of a schedule, as the server reports it. Overdue when dueDate is before today. */
+export interface BillOccurrence {
+  billId: number
+  month: string // "YYYY-MM"
+  dueDate: string // "YYYY-MM-DD"
+}
+
+export interface BillsSnapshot {
+  today: string // the server's Asia/Manila date
+  schedules: Bill[]
+  occurrences: BillOccurrence[]
+}
+
+/** What a person types into the bill form. */
+export interface BillValues {
+  name: string
+  dueDay: string
+  categoryId: number | null
+  estimatedAmount: string // "" for none
+  accountId: number | null
+}

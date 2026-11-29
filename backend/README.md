@@ -8,6 +8,27 @@ The API also has a local production-like image in `backend/Dockerfile`. The
 root Compose stack starts it on the private network and waits for PostgreSQL
 readiness. See the [Milestone 8–9 integration report](../docs/design/MILESTONE_8_9_INTEGRATION.md).
 
+## Upcoming Bills (ADR-027)
+
+Migration `database/010_upcoming_bills.sql` adds schedules, pause intervals and
+monthly skip/payment links. Apply it to existing databases through the current
+verified backup-gated migration process; the API never applies migrations. A
+schedule is planning data. Paying an occurrence creates one ordinary expense
+and links it in the same SQL transaction; the expense payment date controls
+the ledger month. Duplicate or already skipped occurrences return 409, and an
+archived selected category returns 422. Deleting the linked transaction
+clears the link and reopens an occurrence if its date remains eligible.
+
+- `GET /api/bills` returns the Manila calendar date, schedules and unresolved
+  occurrences due today, within 30 days, or overdue. Day 29–31 dates clamp to
+  the month's last day.
+- `POST /api/bills` creates a schedule. `PATCH /api/bills/{id}` accepts either
+  all schedule fields (including explicit `null` for estimate/account) or only
+  `{ "paused": boolean }`.
+- `POST /api/bills/{id}/occurrences/{YYYY-MM}/skip` skips one month.
+- `POST /api/bills/{id}/occurrences/{YYYY-MM}/pay` accepts the regular expense
+  transaction body and returns the created transaction.
+
 Account editing uses `GET /api/accounts/{id}` for current amounts and
 `PUT /api/accounts/{id}` to set the desired current amount. Send `name`, `type`,
 `current_balance`, `current_debt`, and `credit_limit`; money fields are decimal

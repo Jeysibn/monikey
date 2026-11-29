@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { AppShell, type View } from '@/components/AppShell'
 import { AddAccountDialog } from '@/components/AddAccountDialog'
 import { EditAccountDialog } from '@/components/EditAccountDialog'
+import { BillsDialog } from '@/components/bills/BillsDialog'
 import { ClassifyDialog } from '@/components/kakeibo/ClassifyDialog'
 import { KakeiboPlanDialog } from '@/components/kakeibo/KakeiboPlanDialog'
 import { AccountDetailsContext, type AccountDetailsServices } from '@/components/accounts/accountDetailsContext'
@@ -15,6 +16,7 @@ import { accountSavedMessage, accountUpdatedMessage, type AccountValues } from '
 import { describeWriteError } from '@/lib/apiErrors'
 import { loadRecentAccountActivity } from '@/lib/accountActivity'
 import { entryMatchesFilters, NO_ACTIVITY_FILTERS, withCategory, withKind, type ActivityFilters } from '@/lib/activityFilters'
+import { payValues, type DueBill } from '@/lib/bills'
 import { accountsFor, type EntryKind, type EntryValues } from '@/lib/entryForm'
 import { deleteSummary, saveMessage, targetOf } from '@/lib/entryText'
 import { ACTIVITY_PAGE_SIZE, monthLabel, monthOf, nextPageSize } from '@/lib/finance'
@@ -27,7 +29,7 @@ import { useResource } from '@/useResource'
 import { clearWalletCardProduct, readWalletPreferences, saveWalletCardProduct, type WalletPreferencesV1 } from '@/wallet/walletPreferences'
 import type { CardChoice } from '@/components/AccountForm'
 import { pendingCardUploads, serverStoresCards } from '@/wallet/walletModel'
-import type { ActivityItem, AddState, EntryTarget, KakeiboEnvelope, KakeiboPlanValues, KakeiboReviewValues, KakeiboWeekNotes, LedgerSnapshot } from '@/types'
+import type { ActivityItem, AddState, Bill, BillValues, EntryTarget, KakeiboEnvelope, KakeiboPlanValues, KakeiboReviewValues, KakeiboWeekNotes, LedgerSnapshot } from '@/types'
 import { AccountsView } from '@/views/AccountsView'
 import { CategoriesView } from '@/views/CategoriesView'
 import { ActivityView } from '@/views/ActivityView'
@@ -122,6 +124,7 @@ function App() {
   const weeks = weeksOfMonth(month, source.today)
   const weekStart = weekPick?.month === month && weeks.includes(weekPick.week) ? weekPick.week : defaultWeek(month, source.today)
   const [session, setSession] = useState<EntrySession | null>(null)
+  const [billsOpen, setBillsOpen] = useState(false) // the Manage bills dialog
   const [status, setStatus] = useState<StatusNote | null>(null)
   // Remembered for this visit only (spec section 7): the last account used, and the last "pay from" account.
   const lastAccount = useRef<number | null>(null)
@@ -145,6 +148,7 @@ function App() {
     (signal) => source.loadActivity({ month, accountId: accountFilter, limit: pageSize, filters: activityFilters }, signal),
     version,
   )
+  const bills = useResource(view === 'overview' ? 'bills' : null, (signal) => source.loadBills(signal), version)
   const kakeibo = useResource(view === 'kakeibo' ? `kakeibo:${month}` : null, (signal) => source.loadKakeiboMonth(month, signal), version)
   const kakeiboWeek = useResource(view === 'kakeibo' ? `kakeibo-week:${weekStart}` : null, (signal) => source.loadKakeiboWeek(weekStart, signal), version)
   const snapshot = useMemo<LedgerSnapshot | undefined>(
@@ -265,9 +269,49 @@ function App() {
     setSession({ mode: 'edit', values: item.entry, target: targetOf(item), confirmFirst })
   }
 
-  const saveEntry = async (values: EntryValues, target?: EntryTarget) => {
+  /** Overview "Pay" on a bill: Quick Add as an expense, starting from the bill's estimate, account and category. */
+  const openPayBill = (item: DueBill, from: HTMLElement) => {
+    if (!snapshot) return
+    rememberOpener(from)
+    const { values, replaceCategory } = payValues(item, snapshot, source.today, startEntry(snapshot, 'expense', null, item.bill.accountId ?? undefined))
+    setSession({ mode: 'add', values, bill: { id: item.bill.id, month: item.occurrence.month, label: `${item.bill.name} (${monthLabel(item.occurrence.month)})`, replaceCategory } })
+  }
+  /** Skip one month. Resolves with a message to show on failure, or null when it worked. */
+  const skipBill = async (item: DueBill): Promise<string | null> => {
     try {
-      await source.saveEntry(values, target)
+      await source.skipBillOccurrence(item.bill.id, item.occurrence.month)
+    } catch (err) {
+      return describeWriteError(err, 'bill-action').message
+    }
+    setVersion((v) => v + 1)
+    document.getElementById('upcoming-bills-title')?.focus() // the skipped row is about to go
+    setStatus({ text: `${item.bill.name} skipped for ${monthLabel(item.occurrence.month)}. Your accounts and activity are unchanged.` })
+    return null
+  }
+  const saveBill = async (values: BillValues, id?: number) => {
+    try {
+      await source.saveBill(values, id)
+    } catch (err) {
+      throw describeWriteError(err, 'save-bill')
+    }
+    setVersion((v) => v + 1)
+    setStatus({ text: `${values.name.trim()} ${id === undefined ? 'added to' : 'updated in'} your bills. Your accounts and activity are unchanged.` })
+  }
+  const setBillPaused = async (bill: Bill, paused: boolean) => {
+    try {
+      await source.setBillPaused(bill.id, paused)
+    } catch (err) {
+      throw describeWriteError(err, 'bill-action')
+    }
+    setVersion((v) => v + 1)
+    setStatus({ text: paused ? `${bill.name} paused. Your accounts and activity are unchanged.` : `${bill.name} resumed. Months you paused aren't added.` })
+  }
+
+  const saveEntry = async (values: EntryValues, target?: EntryTarget) => {
+    const paying = !target ? session?.bill : undefined
+    try {
+      if (paying) await source.payBillOccurrence(paying.id, paying.month, values)
+      else await source.saveEntry(values, target)
     } catch (err) {
       throw describeWriteError(err, target ? 'edit-entry' : 'add-entry') // the form keeps what was typed and shows this
     }
@@ -280,6 +324,7 @@ function App() {
     let text = 'Saved.'
     try {
       text = saveMessage(values, await freshSnapshot(source))
+      if (paying) text += ' Bill marked paid.'
     } catch {
       /* the screens fetch again below */
     }
@@ -456,6 +501,7 @@ function App() {
             accounts={accounts}
             summary={summary}
             recent={recent}
+            bills={bills}
             month={month}
             loading={demoLoading}
             addState={addState}
@@ -467,6 +513,9 @@ function App() {
             onTransfer={openTransferFrom}
             onAddExpense={openExpenseOn}
             onOpenAccounts={() => setView('accounts')}
+            onPayBill={openPayBill}
+            onSkipBill={skipBill}
+            onManageBills={(from) => { rememberOpener(from); setBillsOpen(true) }}
             walletPreferences={walletPreferences}
             onOpenActivity={(m) => {
               setMonth(m)
@@ -586,6 +635,16 @@ function App() {
             onSubmit={saveEntry}
             onDelete={deleteEntry}
             onOpenChange={(open) => !open && setSession(null)}
+            onClosed={restoreFocus}
+          />
+
+          <BillsDialog
+            open={billsOpen}
+            bills={bills.data}
+            snapshot={snapshot}
+            onSave={saveBill}
+            onSetPaused={setBillPaused}
+            onOpenChange={setBillsOpen}
             onClosed={restoreFocus}
           />
 

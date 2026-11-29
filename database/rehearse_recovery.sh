@@ -101,6 +101,7 @@ run_sql_file "$migration_db" "$script_dir/006_kakeibo_plan_presence.sql"
 run_sql_file "$migration_db" "$script_dir/007_custom_categories.sql"
 run_sql_file "$migration_db" "$script_dir/008_category_icons.sql"
 run_sql_file "$migration_db" "$script_dir/009_category_colors.sql"
+run_sql_file "$migration_db" "$script_dir/010_upcoming_bills.sql"
 migrated_snapshot="$(financial_snapshot "$migration_db")"
 if [[ "$migrated_snapshot" != "$before_snapshot" ]]; then
   echo "Migration changed the financial snapshot." >&2
@@ -111,7 +112,7 @@ if [[ "$unclassified" != "0" ]]; then
   echo "Migration assigned a historical Kakeibo classification." >&2
   exit 1
 fi
-echo "Migrations 005–009 preserve synthetic records, balances, totals, and historical NULL classifications."
+echo "Migrations 005–010 preserve synthetic records, balances, totals, and historical NULL classifications."
 
 port_mapping="$(docker port "$test_container" 5432/tcp | head -n 1)"
 test_port="${port_mapping##*:}"

@@ -1,13 +1,18 @@
 import { ApiError, FAILED_DELETE, FAILED_SAVE, GONE_ON_EDIT, type ActivityQuery, type CategoryValues, type DataSource } from './dataSource.ts'
 import { toAccountAction, entryExists, ledgerReducer, toAction, toDeleteAction, toUpdateAction } from './lib/ledger.ts'
 import { parseAccountMoney, validateAccount, type AccountValues } from './lib/accountForm.ts'
+import { parseAmount } from './lib/entryForm.ts'
 import { amountText } from './lib/money.ts'
 import { activityPage, buildSnapshot, kakeiboMonth, kakeiboMonthSnapshot, kakeiboWeek, summarize, liquidBalance, cardStatus, mockAnalytics } from './lib/finance.ts'
 import { isMonday, parsePlanAmount, parseSavedDeclared, validatePlan, validateReview, validateWeekNotes } from './lib/kakeibo.ts'
+import { addDays, BILL_WINDOW_DAYS, dueDateFor } from './lib/bills.ts'
 import { getMockData, type DemoScenario } from './mockData.ts'
 import type {
   AccountsSnapshot,
   ActivityPage,
+  Bill,
+  BillOccurrence,
+  BillsSnapshot,
   Category,
   EntryTarget,
   EntryValues,
@@ -47,6 +52,17 @@ export interface MockOptions {
   failClassifyEvery?: number // ?demo=partial: every n-th expense classification fails, to show a partly failed batch
 }
 
+/** Fictional schedules for the mock: one overdue, one due this week, one on the 31st, one paused. */
+const seedBills = (): MockBill[] => [
+  { id: 1, name: 'Internet', dueDay: 20, categoryId: 7, estimatedAmount: 149_900, accountId: 2, paused: false, startMonth: '2026-10', periods: [] },
+  { id: 2, name: 'Electricity', dueDay: 28, categoryId: 7, estimatedAmount: 200_000, accountId: 3, paused: false, startMonth: '2026-10', periods: [] },
+  { id: 3, name: 'Phone plan', dueDay: 31, categoryId: 7, estimatedAmount: 99_900, accountId: null, paused: false, startMonth: '2026-10', periods: [] },
+  { id: 4, name: 'Streaming', dueDay: 12, categoryId: 8, estimatedAmount: 54_900, accountId: 4, paused: true, startMonth: '2026-10', periods: [{ from: '2026-10-01', to: null }] },
+]
+
+/** A schedule plus its first month and pause periods (due dates in [from, to) are suppressed; `to: null` = still paused), like the API. */
+type MockBill = Bill & { startMonth: string; periods: { from: string; to: string | null }[] }
+
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 /** The API's ADR-020 checks on a card choice: a catalog-shaped ID, and never on a cash account. */
@@ -71,6 +87,31 @@ export function createMockSource({
   let data: MockData = getMockData(scenario)
   let failing = failNextWrite
   let invalid = invalidNextWrite
+  let bills: MockBill[] = data.accounts.length > 0 ? seedBills() : []
+  let nextBillId = 10
+  const handled = new Set<string>() // "billId:YYYY-MM" paid or skipped
+  const occurrences = (): BillOccurrence[] => {
+    const limit = addDays(data.today, BILL_WINDOW_DAYS)
+    const result: BillOccurrence[] = []
+    for (const bill of bills) {
+      const cursor = new Date(`${bill.startMonth}-01T00:00:00Z`)
+      const lastMonth = limit.slice(0, 7)
+      for (let month = bill.startMonth; month <= lastMonth; month = cursor.toISOString().slice(0, 7)) {
+        const dueDate = dueDateFor(month, bill.dueDay)
+        const suppressed = bill.periods.some((p) => dueDate >= p.from && (p.to === null || dueDate < p.to))
+        if (dueDate <= limit && !suppressed && !handled.has(`${bill.id}:${month}`)) {
+          result.push({ billId: bill.id, month, dueDate })
+        }
+        cursor.setUTCMonth(cursor.getUTCMonth() + 1)
+      }
+    }
+    return result
+  }
+  const findBill = (id: number): MockBill => {
+    const bill = bills.find((b) => b.id === id)
+    if (!bill) throw new ApiError(404, 'not_found', 'Bill not found.')
+    return bill
+  }
   const reads = new Map<string, number>() // answers given so far, per kind of read
   const seen = new Set<string>() // requests (kind and parameters) that have been answered or refused once
 
@@ -297,6 +338,60 @@ export function createMockSource({
       // Like the API, the whole set is replaced: a note left blank is cleared.
       const stored = { weekStart, surprise: notes.surprise.trim(), worthwhile: notes.worthwhile.trim(), nextWeek: notes.nextWeek.trim(), updatedAt: nowIso() }
       data = { ...data, kakeiboWeekReviews: [...(data.kakeiboWeekReviews ?? []).filter((r) => r.weekStart !== weekStart), stored] }
+    },
+
+    loadBills: (signal): Promise<BillsSnapshot> =>
+      read('bills', 'bills', signal, () => ({ today: data.today, schedules: bills.map(({ startMonth: _s, periods: _p, ...bill }) => bill), occurrences: occurrences() })),
+
+    saveBill: async (values, id) => {
+      await beginWrite(FAILED_SAVE, 'name')
+      const category = data.categories.find((c) => c.id === values.categoryId)
+      if (!category || category.type !== 'expense' || (category.archived && bills.find((b) => b.id === id)?.categoryId !== category.id)) {
+        throw new ApiError(422, 'invalid_field', 'Choose an active expense category.', 'category_id')
+      }
+      const estimate = values.estimatedAmount.trim() === '' ? null : parseAmount(values.estimatedAmount)
+      const fields = {
+        name: values.name.trim().replace(/\s+/g, ' '),
+        dueDay: Number(values.dueDay),
+        categoryId: category.id,
+        estimatedAmount: estimate && estimate.ok ? estimate.centavos : null,
+        accountId: values.accountId,
+      }
+      if (id === undefined) bills = [...bills, { id: nextBillId++, paused: false, startMonth: data.today.slice(0, 7), periods: [], ...fields }]
+      else {
+        findBill(id)
+        bills = bills.map((b) => b.id === id ? { ...b, ...fields } : b)
+      }
+    },
+
+    setBillPaused: async (id, paused) => {
+      await beginWrite(FAILED_SAVE, '')
+      findBill(id)
+      // Like the API: pausing suppresses due dates from today; resuming restores those on or after today.
+      bills = bills.map((b) => {
+        if (b.id !== id || b.paused === paused) return b
+        const periods = paused
+          ? [...b.periods, { from: data.today, to: null }]
+          : b.periods.map((p) => p.to === null ? { ...p, to: data.today } : p)
+        return { ...b, paused, periods }
+      })
+    },
+
+    skipBillOccurrence: async (id, month) => {
+      await beginWrite(FAILED_SAVE, '')
+      findBill(id)
+      if (!occurrences().some((o) => o.billId === id && o.month === month)) throw new ApiError(404, 'not_found', 'That bill is no longer due.')
+      handled.add(`${id}:${month}`)
+    },
+
+    payBillOccurrence: async (id, month, values) => {
+      await beginWrite(FAILED_SAVE, 'amount')
+      findBill(id)
+      if (!occurrences().some((o) => o.billId === id && o.month === month)) throw new ApiError(409, 'conflict', 'This bill was already paid or skipped.')
+      const category = data.categories.find((c) => c.id === values.categoryId)
+      if (category?.archived) throw new ApiError(422, 'invalid_field', 'Archived categories cannot be used for new transactions.', 'categoryId')
+      data = ledgerReducer(data, toAction(values, nowIso()))
+      handled.add(`${id}:${month}`)
     },
 
     classifyExpense: async (transactionId: number, envelope: KakeiboEnvelope | null): Promise<void> => {

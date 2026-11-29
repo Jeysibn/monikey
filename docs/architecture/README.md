@@ -36,6 +36,7 @@ This ER image is an early schema snapshot and is no longer complete: the source 
 - [ADRs](ADR.md)
 - [Master Plan](MASTER_PLAN.md)
 - [Roadmap](ROADMAP.md)
+- [Upcoming Bills feature proposal](UPCOMING_BILLS_PROPOSAL.md)
 - [AI Agent Playbook](AI_AGENT_PLAYBOOK.md)
 - [Frontend setup checklist](FRONTEND_SETUP.md)
 - [Obsidian guide](OBSIDIAN_GUIDE.md)
